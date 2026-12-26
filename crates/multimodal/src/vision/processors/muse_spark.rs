@@ -2308,9 +2308,29 @@ mod tests {
 
         let variant_cases = [
             (
-                "t1_p16",
+                "t1_p15_stack",
+                r#"{"temporal_patch_size":1,"patch_size":15,"merge_size":2}"#,
+                synth_pattern(300, 300, 13),
+            ),
+            (
+                "t1_p16_stack_edge",
                 r#"{"temporal_patch_size":1,"patch_size":16,"merge_size":2}"#,
                 synth_pattern(320, 320, 7),
+            ),
+            (
+                "t2_p16_stack_edge",
+                r#"{"temporal_patch_size":2,"patch_size":16,"merge_size":2}"#,
+                synth_pattern(320, 320, 14),
+            ),
+            (
+                "t2_p17_heap_edge",
+                r#"{"temporal_patch_size":2,"patch_size":17,"merge_size":2}"#,
+                synth_pattern(306, 306, 15),
+            ),
+            (
+                "t2_p18_heap",
+                r#"{"temporal_patch_size":2,"patch_size":18,"merge_size":2}"#,
+                synth_pattern(324, 324, 16),
             ),
             (
                 "t3_custom_norm",
@@ -2431,6 +2451,43 @@ mod tests {
 
             let _ = buffer_pool::trim_if_quiet();
             let _ = buffer_pool::trim_if_quiet();
+            assert_eq!(
+                TEST_POOL.held(),
+                0,
+                "pool must be empty before recycle pins"
+            );
+
+            // Exact pool byte pins on the success road (315x300 -> 308x308):
+            // resized frame = 284,592 B (512 KiB) + Lanczos mid (512 KiB on x86_64) = 1 MiB;
+            // bf16 wire = 22*22*2*3*14*14*2 = 1,138,368 B (2 MiB class).
+            let wire_cap_1 = buffer_pool::allocation_capacity(1_138_368);
+            let resize_held = if cfg!(target_arch = "x86_64") {
+                2 * buffer_pool::allocation_capacity(284_592)
+            } else {
+                0
+            };
+            let ok_wire = proc
+                .preprocess_wire(&[&img_just_above], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                TEST_POOL.held(),
+                resize_held,
+                "success road must hold exactly the recycled resized frame and Lanczos mid"
+            );
+            let ok_bytes = ok_wire
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            buffer_pool::recycle(ok_bytes);
+            assert_eq!(
+                TEST_POOL.held(),
+                resize_held + wire_cap_1,
+                "recycling the returned wire must add exactly one 2 MiB class buffer"
+            );
+
+            let _ = buffer_pool::trim_if_quiet();
+            let _ = buffer_pool::trim_if_quiet();
             assert_eq!(TEST_POOL.held(), 0, "pool must be empty before error check");
 
             let no_resize_cfg = PreProcessorConfig::from_json(
@@ -2446,9 +2503,31 @@ mod tests {
                 matches!(err, TransformError::ShapeError(_)),
                 "unaligned do_resize=false must return ShapeError, got {err:?}"
             );
+            assert_eq!(
+                TEST_POOL.held(),
+                wire_cap_1,
+                "single-image early error must recycle exactly one 2 MiB wire buffer"
+            );
+
+            let _ = buffer_pool::trim_if_quiet();
+            let _ = buffer_pool::trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "pool must be empty before batch error");
+
+            // 2-image batch error: image 0 (308x308 aligned) succeeds, image 1 (315x300) fails.
+            // Wire = 2 * 1,138,368 = 2,276,736 B (4 MiB class); guard must return it once.
+            let wire_cap_2 = buffer_pool::allocation_capacity(2 * 1_138_368);
+            let batch_err = no_resize
+                .preprocess_wire(&[&img_a, &img_just_above], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err();
             assert!(
-                TEST_POOL.held() > 0,
-                "early error path must recycle pooled wire buffer"
+                matches!(batch_err, TransformError::ShapeError(_)),
+                "second-image batch error must return ShapeError, got {batch_err:?}"
+            );
+            assert_eq!(
+                TEST_POOL.held(),
+                wire_cap_2,
+                "second-image batch error must recycle exactly one 4 MiB wire buffer"
             );
 
             let _ = buffer_pool::trim_if_quiet();
