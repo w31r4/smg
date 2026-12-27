@@ -14,8 +14,14 @@ use axum::{
 use futures::{future::Either, FutureExt};
 use parking_lot::Mutex;
 use smg_grand_central::{
-    engine::{Demands, EncodeItems, Identity, InProcess, MediaCounts, References, UnmetDemand},
+    engine::{
+        DecisionRefused, Declined, Demands, EncodeItems, EncodeLists, Identity, InProcess,
+        IssuedSession, LiftedVeto, MediaCounts, PairAdmission, PairLists, Phase, References,
+        ShedReason, UnmetDemand, Unplaced, WorkerLists,
+    },
+    policies::consistent_hashing::LentRing,
     store,
+    tracking::PlacedPair,
 };
 use smg_worker::{
     health::overload::{BRANCH_ALL_OVERLOADED_FALLBACK, STAGE_SELECTION},
@@ -52,6 +58,7 @@ use crate::{
             overload,
             pair_index::{PdPairIndex, PdWire},
             pd_admission::{self, PdAdmissionGuard, Tried},
+            place_request::{self, TriedIds},
             placement::{
                 self, CandidateFilter, EngineMiss, PairFailure, PipelinePin, Placed,
                 PlacementFailure, PlacementInputs, RefusalSite,
@@ -1263,6 +1270,13 @@ impl WorkerSelectionStage {
                     }
                 }
             }
+            WorkerSelectionMode::EncodePrefillDecode
+                if matches!(ctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_))) =>
+            {
+                return self
+                    .reselect_prepared_encode(ctx, plan, media, partition)
+                    .await;
+            }
             WorkerSelectionMode::PrefillDecode | WorkerSelectionMode::EncodePrefillDecode => {
                 // A retry drops a `rid` kept only for a decode's call: its placement states none of
                 // it, and neither does its decode's call, which reads this snapshot.
@@ -1334,6 +1348,423 @@ impl WorkerSelectionStage {
 
         ctx.workers = Some(workers);
         Ok(())
+    }
+
+    /// Re-select compatible encoder(s) for a prepared-input retry while keeping the healthy
+    /// `(prefill, decode)` pair validated on Attempt 0.
+    async fn reselect_prepared_encode(
+        &self,
+        ctx: &mut DispatchContext,
+        plan: &ExecutionPlan,
+        media: MediaDemands,
+        partition: CachePartitionDemand,
+    ) -> Result<(), Response> {
+        let model_id = ctx.model_id.as_str();
+        let unavailable = || {
+            let mut r = Self::workers_unavailable(model_id);
+            mark_non_retryable(&mut r);
+            r
+        };
+        let (
+            Some(WorkerSelection::Disaggregated {
+                prefill,
+                decode,
+                runtime_type,
+                ..
+            }),
+            Some(EncodeOutputs::PreparedInput(input)),
+        ) = (ctx.workers.take(), ctx.encode_outputs.as_ref())
+        else {
+            return Err(unavailable());
+        };
+        let decode = Arc::clone(decode.worker());
+        if ![&prefill, &decode]
+            .into_iter()
+            .all(|w| ctx.ledger.admits(&**w) && w.is_healthy() && w.circuit_breaker_can_execute())
+        {
+            return Err(unavailable());
+        }
+        let demand = EpdDemands {
+            wire: Some(ctx.wire),
+            encode: media,
+            decode_vision: false,
+            image_fanout: false,
+            partition,
+        };
+        let stated = EncodeStated {
+            stated: self
+                .policy_registry
+                .callers()
+                .states(ctx.pd_stated, ctx.caller.as_ref()),
+            media: input.media_counts(),
+        };
+        let inputs = PlacementInputs {
+            text: ctx.routing.routing_text.as_deref(),
+            tokens: Some(plan.routing_token_ids()).filter(|ids| !ids.is_empty()),
+            headers: ctx.headers.as_ref(),
+            rid_key: self
+                .policy_registry
+                .derive_rid_key(ctx.routing.rid.as_deref()),
+            rid: ctx.routing.rid.as_deref(),
+            cache_namespace: ctx.routing.cache_namespace,
+            tried: &ctx.tried,
+            ..Default::default()
+        };
+        let ((encode_assignments, prefill, decode, runtime_type), guard) = acquire_prefill(
+            self.prefill_admission.as_deref(),
+            ctx.sticky_key.as_deref(),
+            |(_, p, _, _): &PlacedEpdSelection| p,
+            |capacity| {
+                let snapshot = self.canonical_snapshot(model_id);
+                let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+                let (Some(p_pos), Some(d_pos)) = (
+                    pool_position(
+                        &snapshot,
+                        RoutingPool::GrpcPrefill,
+                        &pairs.prefill_pool,
+                        &prefill,
+                    ),
+                    pool_position(
+                        &snapshot,
+                        RoutingPool::GrpcDecode,
+                        &pairs.decode_pool,
+                        &decode,
+                    ),
+                ) else {
+                    return Err(PreparedReselectErr::response(Self::workers_unavailable(
+                        model_id,
+                    )));
+                };
+                if let Some(engine) = self.policy_registry.engine() {
+                    return self.place_prepared_encoders_by_engine(
+                        engine,
+                        &snapshot,
+                        &pairs,
+                        model_id,
+                        (p_pos, d_pos),
+                        input.hashes(),
+                        demand,
+                        stated,
+                        inputs,
+                        capacity,
+                    );
+                }
+                let shedding = self.worker_registry.overload_shed_enabled();
+                let pd_ok = |w: &Arc<dyn Worker>| {
+                    w.is_available()
+                        || (!shedding && overload::vetoed_by_overload_alone(w.as_ref()))
+                };
+                if !pd_ok(&prefill)
+                    || !pd_ok(&decode)
+                    || !pd_admission::has_free_room(decode.as_ref())
+                {
+                    return Err(PreparedReselectErr::response(Self::workers_unavailable(
+                        model_id,
+                    )));
+                }
+                if capacity.is_some_and(|cap| !cap.has_capacity(&prefill)) {
+                    return Err(PreparedReselectErr::AtCapacity);
+                }
+                let capable = |w: &Arc<dyn Worker>| {
+                    WireConstraint::admits(demand.wire, w.as_ref())
+                        && demand.encode.accepts(w.as_ref())
+                        && w.prepared_input().is_some()
+                        && encoder_feeds(w.as_ref(), prefill.as_ref())
+                };
+                let registered = snapshot.pool(RoutingPool::GrpcEncode);
+                let mut available: Vec<Arc<dyn Worker>> = registered
+                    .iter()
+                    .filter(|w| w.is_available() && capable(w))
+                    .cloned()
+                    .collect();
+                let mut lifted = false;
+                if available.is_empty() && !shedding {
+                    available = registered
+                        .iter()
+                        .filter(|w| overload::vetoed_by_overload_alone(w.as_ref()) && capable(w))
+                        .cloned()
+                        .collect();
+                    lifted = !available.is_empty();
+                }
+                let untried: Vec<Arc<dyn Worker>> = available
+                    .iter()
+                    .filter(|w| !inputs.tried.iter().any(|u| u == w.base_url()))
+                    .cloned()
+                    .collect();
+                let pool = if untried.is_empty() {
+                    available
+                } else {
+                    untried
+                };
+                let assignments = self
+                    .assign_classic_encoders(
+                        &snapshot,
+                        &pool,
+                        input.hashes(),
+                        model_id,
+                        true,
+                        lifted,
+                    )
+                    .ok_or_else(|| {
+                        PreparedReselectErr::response(Self::workers_unavailable(model_id))
+                    })?;
+                Ok((
+                    assignments,
+                    Placed::from(Arc::clone(&prefill)),
+                    Placed::from(Arc::clone(&decode)),
+                    runtime_type,
+                ))
+            },
+            |(assignments, prefill, decode, runtime)| {
+                let (prefill, unsent, count) = prefill.unsent();
+                ((assignments, prefill, decode, runtime), unsent, count)
+            },
+        )
+        .await
+        .map_err(|err| {
+            let mut r = Self::acquire_failure(model_id, err, |e| match e {
+                PreparedReselectErr::Response(r) => *r,
+                PreparedReselectErr::AtCapacity => Self::workers_unavailable(model_id),
+            });
+            mark_non_retryable(&mut r);
+            r
+        })?;
+        ctx.pd_prefill_guard = Some(guard);
+        ctx.workers = Some(WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill,
+            decode,
+            runtime_type,
+        });
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pinned pair positions, encode demands, and Grand Central placement inputs"
+    )]
+    fn place_prepared_encoders_by_engine(
+        &self,
+        engine: &'static InProcess,
+        snapshot: &ModelWorkerSnapshot,
+        pairs: &PdPairIndex,
+        model_id: &str,
+        (prefill_pos, decode_pos): (u32, u32),
+        hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        stated: EncodeStated,
+        inputs: PlacementInputs<'_>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    ) -> Result<PlacedEpdSelection, PreparedReselectErr> {
+        let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let untried: Vec<u32> = serving
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !inputs.tried.iter().any(|u| u == w.base_url()))
+            .filter_map(|(i, _)| u32::try_from(i).ok())
+            .collect();
+        let ([prefill_list, decode_list], classes) = pairs.lent();
+        let gates = PinnedPairGates(prefill_list.workers, decode_list.workers, prefill_capacity);
+        let mut kept = EncodeKeys::default();
+        let encode = Self::encode_ask(snapshot, hashes, demand, stated, &mut kept);
+        let mut tried_ids = TriedIds::new();
+        place_request::tried_ids(
+            snapshot.routing(),
+            RoutingPool::GrpcEncode,
+            inputs.tried,
+            &mut tried_ids,
+        );
+        let owned_ring;
+        let ring: Option<&dyn LentRing> =
+            if engine.needs_ring(&[Phase::Encode, Phase::Prefill, Phase::Decode]) {
+                match snapshot.hash_ring() {
+                    Some(own) => Some(own.as_ref()),
+                    None => {
+                        owned_ring = self.policy_registry.hash_ring_of(model_id, snapshot);
+                        owned_ring.as_deref().map(|r| r as &dyn LentRing)
+                    }
+                }
+            } else {
+                None
+            };
+        let profile = place_request::named_profile(engine, inputs.headers);
+        let try_place = |encoders_places: Option<&[u32]>, asked_again: bool| {
+            let mut pair_lists = PairLists::of(prefill_list, decode_list, classes, &gates);
+            pair_lists.prefill_places = Some(std::slice::from_ref(&prefill_pos));
+            pair_lists.decode_places = Some(std::slice::from_ref(&decode_pos));
+            let mut encode_lists = EncodeLists::of(
+                pair_lists,
+                snapshot.lent(RoutingPool::GrpcEncode),
+                &encode.columns.facts,
+                &encode.columns.prefill_classes,
+            );
+            encode_lists.prepared_input = encode.columns.prepared_input;
+            encode_lists.encoders_places = encoders_places;
+            let pass = PlacementInputs {
+                asked_again,
+                ..inputs
+            };
+            let (block, lifted) = (
+                std::cell::Cell::new(None),
+                std::cell::Cell::new(LiftedVeto::None),
+            );
+            let mut request = place_request::place_request(
+                model_id,
+                WorkerLists::Encode(encode_lists),
+                &pass,
+                &tried_ids,
+                demand.wire,
+                stated.stated,
+            );
+            request.encode = Some(encode.items);
+            request.media = encode.media;
+            request.demands.references = encode.references;
+            request.ring = ring;
+            request.refusal_block_kept = Some(&block);
+            request.lifted_veto_kept = Some(&lifted);
+            request.decode_again = true;
+            let own = request.explain_id_header.unwrap_or_default();
+            let issued = engine
+                .issues_session_ids()
+                .then(|| IssuedSession::over(request.headers, own));
+            request.issued_session = issued.as_ref();
+            let placed = if profile.is_empty() {
+                engine.place(&request)
+            } else {
+                engine.place_overriding(&request, profile)
+            }
+            .and_then(|p| {
+                let encoders = p.encoders.workers().to_vec();
+                let enc_lifted = p.encoders.overload_lifted();
+                let mut pair = PlacedPair::by_engine(p, stated.stated)
+                    .ok_or(Unplaced::Refused(DecisionRefused::Faulted))?;
+                if let Some(issued) = issued.as_ref() {
+                    pair.decode = pair.decode.issuing(issued);
+                }
+                Ok((
+                    encoders,
+                    pair,
+                    enc_lifted || lifted.get() != LiftedVeto::None,
+                ))
+            });
+            (placed, block.into_inner())
+        };
+        let (placed, block) = if !untried.is_empty() && untried.len() < serving.len() {
+            match try_place(Some(&untried), false) {
+                (Ok(ok), block) => (Ok(ok), block),
+                (
+                    Err(
+                        u @ Unplaced::Shed {
+                            reason: ShedReason::NoEndpoints | ShedReason::Saturated,
+                            side: None,
+                            ..
+                        },
+                    ),
+                    _,
+                ) if u.refusal().is_none() && u.declined().is_none() => {
+                    engine.take_back(&u);
+                    try_place(None, true)
+                }
+                other => other,
+            }
+        } else {
+            try_place(None, false)
+        };
+        let (encoders, pair, overload_lifted) = match placed {
+            Ok((encoders, pair, overload_lifted)) if !encoders.is_empty() => {
+                (encoders, pair, overload_lifted)
+            }
+            Ok(_) => {
+                return Err(PreparedReselectErr::response(Self::workers_unavailable(
+                    model_id,
+                )));
+            }
+            Err(Unplaced::PrefillsFull) => return Err(PreparedReselectErr::AtCapacity),
+            Err(u) => {
+                return Err(PreparedReselectErr::response(match u {
+                    Unplaced::Refused(_) => placement::decision_failed(model_id),
+                    u if u.refusal().is_some() => placement::preemption_answer(u),
+                    u if u.declined() == Some(Declined::Unbound) => {
+                        placement::no_plan_bound(model_id, "encode")
+                    }
+                    u if u.declined() == Some(Declined::Profile) => placement::unknown_profile(),
+                    Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    } => overload::selection_shed_with(model_id, block.as_ref()),
+                    _ => Self::workers_unavailable(model_id),
+                }));
+            }
+        };
+        if overload_lifted {
+            Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+        }
+        let assignments = self.record_encode_assignments(model_id, encoders);
+        Ok((assignments, pair.prefill, pair.decode, pair.runtime))
+    }
+
+    fn record_encode_assignments(
+        &self,
+        model_id: &str,
+        encoders: Vec<Arc<dyn Worker>>,
+    ) -> Vec<EncodeWorkerAssignment> {
+        let counted_under = self.policy_registry.side_policy_name(Side::Encode);
+        encoders
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| {
+                Metrics::record_worker_selection(
+                    metrics_labels::WORKER_ENCODE,
+                    metrics_labels::CONNECTION_GRPC,
+                    model_id,
+                    counted_under,
+                );
+                EncodeWorkerAssignment { item_index, worker }
+            })
+            .collect()
+    }
+
+    fn assign_classic_encoders(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        encode_workers: &[Arc<dyn Worker>],
+        hashes: &[Vec<u8>],
+        model_id: &str,
+        is_prepared: bool,
+        overload_lifted: bool,
+    ) -> Option<Vec<EncodeWorkerAssignment>> {
+        let encode_policy = self.policy_registry.get_encode_policy();
+        let hash_ring = (!hashes.is_empty() && policy_reads_hash_ring(encode_policy.as_ref()))
+            .then(|| self.policy_registry.hash_ring_of(model_id, snapshot))
+            .flatten();
+        let assignments = if is_prepared && hashes.len() > 1 {
+            assign_prepared_encode_workers(
+                encode_workers,
+                hashes,
+                model_id,
+                encode_policy.as_ref(),
+                hash_ring,
+                overload_lifted,
+            )
+        } else {
+            assign_encode_workers(
+                encode_workers,
+                hashes,
+                model_id,
+                encode_policy.as_ref(),
+                hash_ring,
+                overload_lifted,
+                is_prepared,
+            )
+        }?;
+        if overload_lifted {
+            Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+            debug!(
+                branch = BRANCH_ALL_OVERLOADED_FALLBACK,
+                model_id, "Veto fallback: encode pool over overload thresholds"
+            );
+        }
+        Some(assignments)
     }
 
     pub(crate) fn decode_again(
@@ -3427,17 +3858,7 @@ impl WorkerSelectionStage {
                     answer.take(),
                 )
                 .map(|picked| placement::accept_pair(picked, prefill_capacity))?;
-                let counted_under = self.policy_registry.side_policy_name(Side::Encode);
-                let assigned = |(item_index, worker)| {
-                    Metrics::record_worker_selection(
-                        metrics_labels::WORKER_ENCODE,
-                        metrics_labels::CONNECTION_GRPC,
-                        model_id,
-                        counted_under,
-                    );
-                    EncodeWorkerAssignment { item_index, worker }
-                };
-                let assignments = encoders.into_iter().enumerate().map(assigned).collect();
+                let assignments = self.record_encode_assignments(model_id, encoders);
                 Ok((assignments, pair.prefill, pair.decode, pair.runtime))
             }
         };
@@ -3804,39 +4225,16 @@ impl WorkerSelectionStage {
                 encode_overload_lifted = true;
             }
         }
-        let encode_policy = self.policy_registry.get_encode_policy();
-        let hash_ring = (!hashes.is_empty() && policy_reads_hash_ring(encode_policy.as_ref()))
-            .then(|| self.policy_registry.hash_ring_of(model_id, &snapshot))
-            .flatten();
-        let is_prepared = handoff == Some(EncodeHandoff::PreparedInput);
-        let assignments = if is_prepared && hashes.len() > 1 {
-            assign_prepared_encode_workers(
+        let assignments = self
+            .assign_classic_encoders(
+                &snapshot,
                 &available_encode,
                 hashes,
                 model_id,
-                encode_policy.as_ref(),
-                hash_ring,
+                handoff == Some(EncodeHandoff::PreparedInput),
                 encode_overload_lifted,
             )
-        } else {
-            assign_encode_workers(
-                &available_encode,
-                hashes,
-                model_id,
-                encode_policy.as_ref(),
-                hash_ring,
-                encode_overload_lifted,
-                is_prepared,
-            )
-        }
-        .ok_or(EpdSelectionFailure::Unavailable)?;
-        if encode_overload_lifted {
-            Metrics::record_worker_overload_fallback(STAGE_SELECTION);
-            debug!(
-                branch = BRANCH_ALL_OVERLOADED_FALLBACK,
-                model_id, "Veto fallback: encode pool over overload thresholds"
-            );
-        }
+            .ok_or(EpdSelectionFailure::Unavailable)?;
         Ok((assignments, pair.prefill, pair.decode, pair.runtime))
     }
 
@@ -3887,6 +4285,66 @@ struct EpdDemands {
     decode_vision: bool,
     image_fanout: bool,
     partition: CachePartitionDemand,
+}
+
+enum PreparedReselectErr {
+    AtCapacity,
+    Response(Box<Response>),
+}
+
+impl PreparedReselectErr {
+    fn response(response: Response) -> Self {
+        Self::Response(Box::new(response))
+    }
+}
+
+impl PrefillCandidateError for PreparedReselectErr {
+    fn is_at_capacity(&self) -> bool {
+        matches!(self, Self::AtCapacity)
+    }
+}
+
+struct PinnedPairGates<'a>(
+    &'a [Arc<dyn Worker>],
+    &'a [Arc<dyn Worker>],
+    Option<&'a PrefillSelectionContext<'a>>,
+);
+
+impl std::fmt::Debug for PinnedPairGates<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PinnedPairGates")
+    }
+}
+
+impl PairAdmission for PinnedPairGates<'_> {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.2
+            .is_none_or(|c| self.0.get(prefill).is_some_and(|w| c.has_capacity(w)))
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.1
+            .get(decode)
+            .is_some_and(|w| pd_admission::has_free_room(w.as_ref()))
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (self.2.is_none(), pd_admission::is_disabled())
+    }
+}
+
+fn pool_position(
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    workers: &[Arc<dyn Worker>],
+    target: &Arc<dyn Worker>,
+) -> Option<u32> {
+    let pos = snapshot
+        .routing()
+        .pool_member_index(pool)
+        .and_then(|index| index.position_of(workers, target))
+        .or_else(|| workers.iter().position(|w| Arc::ptr_eq(w, target)))?;
+    u32::try_from(pos).ok()
 }
 
 fn ec_role(worker: &dyn Worker, role: &str) -> bool {
@@ -19816,6 +20274,260 @@ mod tests {
             take_selection_overloaded_scan_steps(),
             0,
             "unpinned disaggregated_role_verdict must answer without scanning"
+        );
+    }
+
+    #[tokio::test]
+    async fn reselect_prepared_encode_keeps_pair_avoids_tried_and_preserves_binding_labels() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+        use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+        use crate::{
+            config::types::RoutingKeyOverrideConfig,
+            routers::{
+                common::{placement::tests::engine_on, retry::is_retryable_response},
+                grpc::{
+                    common::stages::encode::{plan_prepared_input, test_components},
+                    proto_wrapper::ProtoGenerateRequest,
+                },
+            },
+        };
+
+        let model = "epd-prepared-reselect";
+        let make_worker = |port: u16, role: WorkerType, tier: Option<&str>| -> Arc<dyn Worker> {
+            let mut cap = sample_capability(role);
+            cap["ready"] = serde_json::json!(true);
+            if role == WorkerType::Encode {
+                cap["receive_endpoint"] = serde_json::json!(format!("http://127.0.0.1:{port}"));
+            } else if role == WorkerType::Prefill {
+                cap["bootstrap_host"] = serde_json::json!("127.0.0.1");
+                cap["bootstrap_port"] = serde_json::json!(port + 1000);
+            }
+            let mut b = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new(model))
+                .worker_type(role)
+                .runtime_type(RuntimeType::Sglang)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .label("supports_vision", "true")
+                .label("sglang_prepared_key", "same-pd-contract")
+                .label("sglang_prepared", cap.to_string())
+                .label(
+                    "mm_processor",
+                    if role == WorkerType::Encode {
+                        "smg"
+                    } else {
+                        ""
+                    },
+                )
+                .label("mm_media_ref_schemes", "http,https,data");
+            if let Some(t) = tier {
+                b = b.label("tier", t);
+            }
+            Arc::new(b.build())
+        };
+        let make_plan = |images: usize| {
+            let mut content = vec![serde_json::json!({"type": "text", "text": "describe"})];
+            for i in 0..images {
+                content.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("https://example.test/{i}.png")}
+                }));
+            }
+            let req = Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}]
+                }))
+                .unwrap(),
+            );
+            let ctx = RequestContext::for_chat(req, None, model.into(), test_components());
+            plan_prepared_input(&ctx).unwrap().unwrap()
+        };
+        let dummy_exec = ExecutionPlan::EncodePrefillDecode {
+            request: ProtoGenerateRequest::Sglang(Box::default()),
+        };
+        let make_dctx =
+            |p: &Arc<dyn Worker>, d: &Arc<dyn Worker>, images: usize, tried: Vec<String>| {
+                let wire = WireConstraint {
+                    runtime: RuntimeType::Sglang,
+                    connection: ConnectionMode::Grpc,
+                    requires_media_refs: true,
+                    pipeline: PipelinePin::Any,
+                    hints: false,
+                    detail: false,
+                };
+                let mut dctx = dispatch_ctx(model, wire);
+                dctx.routing.needs_vision = true;
+                dctx.encode_outputs =
+                    Some(EncodeOutputs::PreparedInput(Box::new(make_plan(images))));
+                dctx.workers = Some(WorkerSelection::Disaggregated {
+                    encode_assignments: None,
+                    prefill: Arc::clone(p),
+                    decode: Placed::from(Arc::clone(d)),
+                    runtime_type: RuntimeType::Sglang,
+                });
+                dctx.tried = tried;
+                dctx
+            };
+
+        // Test both Classic and Grand Central across 1-image, 2-image, 0/1 busy spare, 1E fallback,
+        // and unhealthy/deregistered P/D rejection.
+        for use_gc in [false, true] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let e1 = make_worker(9601, WorkerType::Encode, None);
+            let e2 = make_worker(9602, WorkerType::Encode, None);
+            let p1 = make_worker(9603, WorkerType::Prefill, None);
+            let d1 = make_worker(9604, WorkerType::Decode, None);
+            for w in [&e1, &e2, &p1, &d1] {
+                registry.register(Arc::clone(w)).unwrap();
+            }
+            let policies = if use_gc {
+                let doc =
+                    PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin")
+                        .expect("epd preset");
+                let spec = AppliedSpec::validate_in(
+                    &doc,
+                    &crate::config::RouterConfig::hosted_stages(None),
+                    &[],
+                )
+                .expect("valid spec");
+                let p = PolicyRegistry::for_engine(
+                    PolicyConfig::RoundRobin,
+                    RoutingKeyOverrideConfig::default(),
+                );
+                engine_on(&p, spec);
+                Arc::new(p)
+            } else {
+                let p = PolicyRegistry::new(PolicyConfig::RoundRobin);
+                p.set_encode_policy(Arc::new(crate::policies::ConsistentHashingPolicy::new()));
+                Arc::new(p)
+            };
+            let stage = WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                policies,
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+
+            // 1-image, 2-image, and 0/1 busy spare on E2 must all pick E2 and keep (P1, D1).
+            let _busy_e2 = WorkerLoadGuard::with_key(Arc::clone(&e2), None);
+            for images in [1_usize, 2] {
+                let mut dctx = make_dctx(&p1, &d1, images, vec![e1.base_url().to_string()]);
+                stage
+                    .reselect(&mut dctx, &dummy_exec)
+                    .await
+                    .expect("reselect onto e2");
+                let sel = dctx.workers.as_ref().unwrap();
+                assert!(
+                    Arc::ptr_eq(sel.prefill_worker().unwrap(), &p1),
+                    "use_gc={use_gc}"
+                );
+                assert!(
+                    Arc::ptr_eq(sel.decode_worker().unwrap(), &d1),
+                    "use_gc={use_gc}"
+                );
+                let encs: Vec<&str> = sel
+                    .encode_assignments()
+                    .unwrap()
+                    .iter()
+                    .map(|a| a.worker.url())
+                    .collect();
+                assert!(
+                    !encs.is_empty() && encs.iter().all(|u| *u == e2.url()),
+                    "use_gc={use_gc} images={images}: {encs:?}"
+                );
+                assert!(dctx.pd_prefill_guard.is_some());
+            }
+            drop(_busy_e2);
+
+            // 1E fallback: when E2 is unavailable and E1 was tried, fall back to E1 keeping (P1, D1).
+            e2.set_status(smg_worker::worker::WorkerStatus::NotReady);
+            let mut dctx = make_dctx(&p1, &d1, 1, vec![e1.base_url().to_string()]);
+            stage
+                .reselect(&mut dctx, &dummy_exec)
+                .await
+                .expect("1E fallback");
+            assert_eq!(
+                dctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0]
+                    .worker
+                    .url(),
+                e1.url()
+            );
+            e2.set_status(smg_worker::worker::WorkerStatus::Ready);
+
+            // Unhealthy or deregistered retained P1 fails fast as non-retryable 503.
+            p1.record_circuit_breaker_outcome(false);
+            let mut dctx = make_dctx(&p1, &d1, 1, vec![e1.base_url().to_string()]);
+            let err = stage.reselect(&mut dctx, &dummy_exec).await.unwrap_err();
+            assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!is_retryable_response(&err));
+            p1.record_circuit_breaker_outcome(true);
+            registry.remove_by_url(p1.url());
+            let mut dctx = make_dctx(&p1, &d1, 1, vec![e1.base_url().to_string()]);
+            let err = stage.reselect(&mut dctx, &dummy_exec).await.unwrap_err();
+            assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!is_retryable_response(&err));
+        }
+
+        // Grand Central binding labels (`tier=gold`): never leak onto unlabeled E2; prefer gold E3.
+        let registry = Arc::new(WorkerRegistry::new());
+        let e_gold1 = make_worker(9701, WorkerType::Encode, Some("gold"));
+        let e_silver = make_worker(9702, WorkerType::Encode, None);
+        let p_gold = make_worker(9703, WorkerType::Prefill, Some("gold"));
+        let d_gold = make_worker(9704, WorkerType::Decode, Some("gold"));
+        for w in [&e_gold1, &e_silver, &p_gold, &d_gold] {
+            registry.register(Arc::clone(w)).unwrap();
+        }
+        let mut doc =
+            PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin").unwrap();
+        doc.view.labels = vec!["tier=gold".into()];
+        for binding in &mut doc.bindings {
+            binding.labels = vec!["tier=gold".into()];
+        }
+        let spec =
+            AppliedSpec::validate_in(&doc, &crate::config::RouterConfig::hosted_stages(None), &[])
+                .unwrap();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let mut dctx = make_dctx(&p_gold, &d_gold, 1, vec![e_gold1.base_url().to_string()]);
+        stage
+            .reselect(&mut dctx, &dummy_exec)
+            .await
+            .expect("gold singleton fallback");
+        assert_eq!(
+            dctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0]
+                .worker
+                .url(),
+            e_gold1.url(),
+            "must stay on tier=gold rather than leaking onto unlabeled E2"
+        );
+        let e_gold2 = make_worker(9705, WorkerType::Encode, Some("gold"));
+        registry.register(Arc::clone(&e_gold2)).unwrap();
+        let mut dctx = make_dctx(&p_gold, &d_gold, 1, vec![e_gold1.base_url().to_string()]);
+        stage
+            .reselect(&mut dctx, &dummy_exec)
+            .await
+            .expect("gold failover to e_gold2");
+        assert_eq!(
+            dctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0]
+                .worker
+                .url(),
+            e_gold2.url(),
+            "must pick untried tier=gold encoder E3"
         );
     }
 }

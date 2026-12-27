@@ -5,8 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::grpc_harness::{
-    grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+use common::{
+    grpc_harness::{
+        grpc_router, grpc_router_config, serve_mock_worker_with, serve_mock_worker_with_bootstrap,
+    },
+    metrics_capture::render_after,
 };
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat, traits::Tokenizer, MockTokenizer, TokenizerRegistry,
@@ -18,7 +21,10 @@ use mock_worker::{
 };
 use serde_json::{json, Value};
 use smg::{
-    config::RoutingMode, middleware::TenantRequestMeta, routers::RouterTrait, tenant::TenantKey,
+    config::{CircuitBreakerConfig, PolicyConfig, RetryConfig, RoutingMode},
+    middleware::TenantRequestMeta,
+    routers::RouterTrait,
+    tenant::TenantKey,
     workflow::Job,
 };
 use smg_worker::identity::basic::{RuntimeType, WorkerType};
@@ -30,6 +36,7 @@ const MODEL: &str = "pd-prepared-input-test-model";
 const OUTPUT_TOKENS: u32 = 3;
 const ANSWER: [u32; OUTPUT_TOKENS as usize] = [1, 2, 6];
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const IMAGE_SECOND: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const CHAT_TEMPLATE: &str = "{% for message in messages %}{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or content['type'] == 'image_url' %}<image>{% elif content['type'] == 'text' %}{{ content['text'] }}{% endif %}{% endfor %}{% endif %}{% endfor %}";
 const REGISTRATION_BOUND: Duration = Duration::from_secs(30);
 
@@ -39,7 +46,11 @@ const ROLES: [(Role, &str, WorkerType); 3] = [
     (Role::Decode, "decode", WorkerType::Decode),
 ];
 
-fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
+fn capability_with_endpoint(
+    role: &str,
+    bootstrap_port: Option<u16>,
+    receive_endpoint: &str,
+) -> String {
     let mut capability = json!({
         "version": 1,
         "role": role,
@@ -54,7 +65,7 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
         "ready": true,
     });
     if role == "encoder" {
-        capability["receive_endpoint"] = json!("http://127.0.0.1:9000");
+        capability["receive_endpoint"] = json!(receive_endpoint);
     }
     if let Some(port) = bootstrap_port {
         capability["bootstrap_host"] = json!("127.0.0.1");
@@ -64,6 +75,17 @@ fn capability(role: &str, bootstrap_port: Option<u16>) -> String {
 }
 
 async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
+    worker_with(role, name, bootstrap, 0, "http://127.0.0.1:9000", false).await
+}
+
+async fn worker_with(
+    role: Role,
+    name: &str,
+    bootstrap: Option<TcpListener>,
+    encode_ms_per_item: u64,
+    receive_endpoint: &str,
+    realistic: bool,
+) -> u16 {
     let bootstrap_port = bootstrap.as_ref().map(|listener| {
         listener
             .local_addr()
@@ -80,12 +102,13 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
         model_id: MODEL.to_string(),
         tokenizer_path: MODEL.to_string(),
         gen_delay: Duration::ZERO,
+        encode_ms_per_item,
         output_tokens: OUTPUT_TOKENS,
         engine: EngineParams {
             output_prefix: ANSWER.to_vec(),
             ..EngineParams::default()
         },
-        realistic: false,
+        realistic,
         supports_vision: Some(true),
         ..Config::default()
     };
@@ -96,7 +119,11 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
     let mut info = serde_json::Map::new();
     info.insert(
         "sglang_prepared".to_owned(),
-        Value::String(capability(name, bootstrap_port)),
+        Value::String(capability_with_endpoint(
+            name,
+            bootstrap_port,
+            receive_endpoint,
+        )),
     );
     if role == Role::Encode {
         info.insert("mm_processor".to_owned(), json!("smg"));
@@ -465,4 +492,315 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         };
         assert_eq!(status, expected, "{body}");
     }
+}
+
+struct PreparedRetryCluster {
+    router: Box<dyn RouterTrait>,
+    http: reqwest::Client,
+    admin_port: u16,
+    admin_task: tokio::task::JoinHandle<()>,
+    _model_dir: tempfile::TempDir,
+}
+
+impl PreparedRetryCluster {
+    async fn boot(
+        encode_ports: &[u16],
+        prefill: u16,
+        bootstrap: u16,
+        decode: u16,
+        tok_id: &str,
+    ) -> Self {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("admin port");
+        let admin_port = admin_listener.local_addr().expect("admin addr").port();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "ephemeral mock admin server aborted on drop"
+        )]
+        let admin_task = tokio::spawn(mock_worker::admin::serve_with_listener(
+            Arc::new(Config::default()),
+            admin_listener,
+        ));
+        let url = |p: u16| format!("grpc://127.0.0.1:{p}");
+        let config = grpc_router_config()
+            .mode(RoutingMode::EncodePrefillDecode {
+                encode_urls: encode_ports.iter().map(|&p| (url(p), None)).collect(),
+                prefill_urls: vec![(url(prefill), Some(bootstrap))],
+                decode_urls: vec![url(decode)],
+                encode_policy: Some(PolicyConfig::ConsistentHashing),
+                prefill_policy: None,
+                decode_policy: None,
+            })
+            .round_robin_policy()
+            .retry_config(RetryConfig {
+                max_retries: 3,
+                initial_backoff_ms: 5,
+                max_backoff_ms: 10,
+                ..RetryConfig::default()
+            })
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 10,
+                ..CircuitBreakerConfig::default()
+            })
+            .startup_worker_runtime_type(Some(RuntimeType::Sglang))
+            .worker_startup_timeout_secs(60)
+            .worker_startup_check_interval_secs(1)
+            .build_unchecked();
+        let source = tempfile::tempdir().expect("temp model dir");
+        std::fs::write(source.path().join("config.json"), "{}").expect("write config.json");
+        let tokenizers = Arc::new(TokenizerRegistry::new());
+        let tok: Arc<dyn Tokenizer> = Arc::new(
+            MockTokenizer::new()
+                .with_content_format(ChatTemplateContentFormat::OpenAI)
+                .with_chat_template(CHAT_TEMPLATE)
+                .expect("chat template"),
+        );
+        tokenizers
+            .load(
+                tok_id,
+                MODEL,
+                &source.path().to_string_lossy(),
+                || async move { Ok(tok) },
+            )
+            .await
+            .expect("load tokenizer");
+        let mut ctx_cfg = config.clone();
+        ctx_cfg.health_check.disable_health_check = true;
+        let app_ctx =
+            common::create_test_context_with_tokenizer_registry(ctx_cfg, tokenizers).await;
+        app_ctx
+            .worker_job_queue
+            .get()
+            .expect("job queue")
+            .submit(Job::InitializeWorkersFromConfig {
+                router_config: Box::new(config),
+            })
+            .await
+            .expect("submit startup registration");
+        let expected = encode_ports.len() + 2;
+        let started = Instant::now();
+        while app_ctx
+            .worker_registry
+            .get_all()
+            .iter()
+            .filter(|w| w.is_healthy())
+            .count()
+            < expected
+        {
+            assert!(
+                started.elapsed() < REGISTRATION_BOUND,
+                "workers did not register"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Self {
+            router: grpc_router(&app_ctx, Vec::new()).await,
+            http: app_ctx.client.clone(),
+            admin_port,
+            admin_task,
+            _model_dir: source,
+        }
+    }
+
+    async fn arm_fault(&self, port: u16, query: &str) {
+        let url = format!(
+            "http://127.0.0.1:{}/admin/fault/grpc:{port}/fail?{query}",
+            self.admin_port
+        );
+        assert_eq!(
+            self.http
+                .post(url)
+                .send()
+                .await
+                .expect("arm fault")
+                .status(),
+            reqwest::StatusCode::OK
+        );
+    }
+
+    async fn fail_pending(&self, port: u16) -> Option<u64> {
+        let url = format!(
+            "http://127.0.0.1:{}/admin/fault/grpc:{port}",
+            self.admin_port
+        );
+        let resp = self.http.get(url).send().await.expect("read fault");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        resp.json::<Value>().await.expect("fault json")["workers"][0]["fail_pending"].as_u64()
+    }
+}
+
+impl Drop for PreparedRetryCluster {
+    fn drop(&mut self) {
+        self.admin_task.abort();
+    }
+}
+
+#[test]
+fn prepared_input_retries_onto_healthy_encoder_and_stops_on_client_or_pd_failures() {
+    let mut prefill_url = String::new();
+    let mut decode_url = String::new();
+    let one_image = || {
+        json!([
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ])
+    };
+    let two_images = || {
+        json!([
+            {"type": "text", "text": "Compare these two pictures."},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+            {"type": "image_url", "image_url": {"url": IMAGE_SECOND}},
+        ])
+    };
+
+    let rendered = render_after(|| async {
+        let bl = TcpListener::bind("127.0.0.1:0").await.expect("bootstrap");
+        let bootstrap = bl.local_addr().expect("addr").port();
+        let e1 = worker_with(
+            Role::Encode,
+            "encoder",
+            None,
+            0,
+            "http://127.0.0.1:9001",
+            true,
+        )
+        .await;
+        let e2 = worker_with(
+            Role::Encode,
+            "encoder",
+            None,
+            0,
+            "http://127.0.0.1:9002",
+            true,
+        )
+        .await;
+        let prefill = worker_with(
+            Role::Prefill,
+            "prefill",
+            Some(bl),
+            150,
+            "http://127.0.0.1:9000",
+            false,
+        )
+        .await;
+        let decode = worker_with(
+            Role::Decode,
+            "decode",
+            None,
+            0,
+            "http://127.0.0.1:9000",
+            false,
+        )
+        .await;
+        prefill_url = format!("grpc://127.0.0.1:{prefill}");
+        decode_url = format!("grpc://127.0.0.1:{decode}");
+        let cluster =
+            PreparedRetryCluster::boot(&[e1, e2], prefill, bootstrap, decode, "retry-tok-1").await;
+
+        let (e1_before, e2_before) = (counted(e1)[1], counted(e2)[1]);
+        let (status, body) = chat(cluster.router.as_ref(), one_image()).await;
+        assert_eq!(status, http::StatusCode::OK, "warm-up failed: {body}");
+        let (primary, backup) = if counted(e1)[1] > e1_before {
+            (e1, e2)
+        } else {
+            assert!(counted(e2)[1] > e2_before);
+            (e2, e1)
+        };
+
+        // 1. UNAVAILABLE (503) and CANCELLED (499) retry transparently onto backup.
+        for (code, label) in [(503_u16, "UNAVAILABLE"), (499_u16, "CANCELLED")] {
+            cluster
+                .arm_fault(primary, &format!("status={code}&count=10"))
+                .await;
+            let backup_before = counted(backup)[1];
+            let (status, body) = chat(cluster.router.as_ref(), one_image()).await;
+            assert_eq!(status, http::StatusCode::OK, "{label} retry failed: {body}");
+            assert_eq!(body["usage"]["completion_tokens"], OUTPUT_TOKENS);
+            assert_eq!(cluster.fail_pending(primary).await, Some(9));
+            assert_eq!(counted(backup)[1], backup_before + 1);
+        }
+
+        // 2. 2-image RESOURCE_EXHAUSTED (429) collapses retry onto backup.
+        cluster.arm_fault(primary, "status=429").await;
+        let backup_before = counted(backup)[1];
+        let (status, body) = chat(cluster.router.as_ref(), two_images()).await;
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "2-image 429 retry failed: {body}"
+        );
+        assert_eq!(body["usage"]["completion_tokens"], OUTPUT_TOKENS);
+        assert!(counted(backup)[1] > backup_before);
+
+        // 3. Client INVALID_ARGUMENT (400) stops immediately without touching backup.
+        cluster.arm_fault(primary, "status=400&count=10").await;
+        let backup_before = counted(backup)[1];
+        let (status, body) = chat(cluster.router.as_ref(), one_image()).await;
+        assert_eq!(
+            status,
+            http::StatusCode::BAD_REQUEST,
+            "400 must not retry: {body}"
+        );
+        assert_eq!(cluster.fail_pending(primary).await, Some(9));
+        assert_eq!(counted(backup)[1], backup_before);
+        cluster.arm_fault(primary, "status=0").await;
+    });
+
+    for (role, worker_url) in [("prefill", &prefill_url), ("decode", &decode_url)] {
+        let has_cb_failure = rendered.lines().any(|line| {
+            line.starts_with("smg_worker_cb_outcomes_total{")
+                && line.contains(worker_url.as_str())
+                && line.contains("outcome=\"failure\"")
+        });
+        assert!(!has_cb_failure, "{role} recorded CB failure:\n{rendered}");
+    }
+
+    // 4. Prefill 503 and mid-stream decode failure (503 after_tokens=1) never replay PreparedInput.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let bl = TcpListener::bind("127.0.0.1:0").await.expect("bootstrap");
+        let bootstrap = bl.local_addr().expect("addr").port();
+        let e1 = worker_with(
+            Role::Encode,
+            "encoder",
+            None,
+            0,
+            "http://127.0.0.1:9001",
+            true,
+        )
+        .await;
+        let prefill = worker_with(
+            Role::Prefill,
+            "prefill",
+            Some(bl),
+            0,
+            "http://127.0.0.1:9000",
+            true,
+        )
+        .await;
+        let decode = worker_with(
+            Role::Decode,
+            "decode",
+            None,
+            0,
+            "http://127.0.0.1:9000",
+            true,
+        )
+        .await;
+        let cluster =
+            PreparedRetryCluster::boot(&[e1], prefill, bootstrap, decode, "retry-tok-2").await;
+
+        cluster.arm_fault(prefill, "status=503&count=10").await;
+        let (status, body) = chat(cluster.router.as_ref(), one_image()).await;
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(cluster.fail_pending(prefill).await, Some(9));
+        cluster.arm_fault(prefill, "status=0").await;
+
+        cluster
+            .arm_fault(decode, "status=503&after_tokens=1&count=10")
+            .await;
+        let (status, body) = chat(cluster.router.as_ref(), one_image()).await;
+        assert_ne!(status, http::StatusCode::OK, "{body}");
+        assert_eq!(cluster.fail_pending(decode).await, Some(9));
+        cluster.arm_fault(decode, "status=0").await;
+    });
 }

@@ -1064,13 +1064,14 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
 pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
     Transport(String),
+    LocalRefusal(String),
 }
 
 impl std::fmt::Display for EncodeDispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
-            Self::Transport(message) => f.write_str(message),
+            Self::Transport(message) | Self::LocalRefusal(message) => f.write_str(message),
         }
     }
 }
@@ -1103,6 +1104,7 @@ pub(crate) fn record_sglang_encode_outcome(
                 metrics_labels::ERROR_BACKEND,
             );
         }
+        Err(EncodeDispatchFailure::LocalRefusal(_)) => {}
     }
 }
 
@@ -1133,15 +1135,16 @@ pub(crate) async fn send_sglang_encode_rpc(
                 WorkerError::ConnectionFailed { reason, .. }
                     if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
             );
-            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !is_local_refusal {
-                record_sglang_encode_outcome(worker, &outcome, charges);
+            if is_local_refusal {
+                return Err(EncodeDispatchFailure::LocalRefusal(err.to_string()));
             }
+            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
+            record_sglang_encode_outcome(worker, &outcome, charges);
             return outcome;
         }
     };
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err(EncodeDispatchFailure::Transport(
+        return Err(EncodeDispatchFailure::LocalRefusal(
             "encoder requires SGLang gRPC".into(),
         ));
     };
@@ -2384,7 +2387,7 @@ pub(crate) mod tests {
             let refused_by_policy = send_encode(&policy_worker, "policy-1").await;
             assert!(matches!(
                 refused_by_policy,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(policy_worker.circuit_breaker_state(), CircuitState::Closed);
 
@@ -2398,7 +2401,7 @@ pub(crate) mod tests {
                 .build();
             assert!(matches!(
                 send_encode(&non_gateway, "non-gateway-1").await,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(non_gateway.circuit_breaker_state(), CircuitState::Closed);
         });

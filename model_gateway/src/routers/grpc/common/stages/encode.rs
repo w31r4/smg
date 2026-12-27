@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
+use smg_grand_central::engine::MediaCounts;
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -642,16 +643,93 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     hasher.finalize().as_bytes().to_vec()
 }
 
+fn prepared_media(modality: i32, url: String, detail: Option<ImageDetail>) -> PreparedMedia {
+    let detail = detail.map(to_prepared_detail);
+    if modality == common_proto::Modality::Video as i32 {
+        PreparedMedia::Video { url, detail }
+    } else {
+        PreparedMedia::Image { url, detail }
+    }
+}
+
+/// Failed prepared-input encode part tagged with its encoder's base URL so retries can avoid it.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedEncodeFailure {
+    pub(crate) encoder: String,
+    pub(crate) failure: EncodeDispatchFailure,
+}
+
+impl std::fmt::Display for PreparedEncodeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.failure, f)
+    }
+}
+
 impl PreparedInputPlan {
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
     }
 
+    pub(crate) fn media_counts(&self) -> MediaCounts {
+        let mut counts = MediaCounts::NONE;
+        for item in &self.refs.items {
+            if item.modality == common_proto::Modality::Video as i32 {
+                counts.video = counts.video.saturating_add(1);
+            } else {
+                counts.images = counts.images.saturating_add(1);
+            }
+        }
+        counts
+    }
+
     pub(crate) fn job(
+        &self,
+        generation: &mut sglang_proto::GenerateRequest,
+        workers: &WorkerSelection,
+    ) -> Result<PreparedInputJob, tonic::Status> {
+        let media = self
+            .refs
+            .items
+            .iter()
+            .zip(&self.details)
+            .map(|(item, detail)| prepared_media(item.modality, item.url.clone(), *detail));
+        Self::build_job(
+            self.deadline,
+            self.refs.items.is_empty(),
+            generation,
+            workers,
+            media,
+        )
+    }
+
+    /// Consume the plan without cloning media URLs or inline base64 payloads on the final attempt.
+    pub(crate) fn into_job(
         self,
         generation: &mut sglang_proto::GenerateRequest,
         workers: &WorkerSelection,
     ) -> Result<PreparedInputJob, tonic::Status> {
+        let empty = self.refs.items.is_empty();
+        let media = self
+            .refs
+            .items
+            .into_iter()
+            .zip(self.details)
+            .map(|(item, detail)| prepared_media(item.modality, item.url, detail));
+        Self::build_job(self.deadline, empty, generation, workers, media)
+    }
+
+    fn build_job(
+        deadline: Instant,
+        empty: bool,
+        generation: &mut sglang_proto::GenerateRequest,
+        workers: &WorkerSelection,
+        media: impl IntoIterator<Item = PreparedMedia>,
+    ) -> Result<PreparedInputJob, tonic::Status> {
+        if empty {
+            return Err(tonic::Status::invalid_argument(
+                "prepared input has no media items",
+            ));
+        }
         let prefill = workers
             .prefill_worker()
             .ok_or_else(|| tonic::Status::internal("missing P"))?;
@@ -691,8 +769,7 @@ impl PreparedInputPlan {
             encoder_receive_endpoints.push(e.receive_endpoint.clone());
             encoders.push(Arc::clone(&assignment.worker));
         }
-        let remaining = self
-            .deadline
+        let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
         let attempt = Uuid::now_v7().to_string();
@@ -703,29 +780,6 @@ impl PreparedInputPlan {
         let bootstrap_room = rendezvous.bootstrap_room;
         let prefill_rid = format!("{attempt}-p");
         let decode_rid = format!("{attempt}-d");
-        if self.refs.items.is_empty() {
-            return Err(tonic::Status::invalid_argument(
-                "prepared input has no media items",
-            ));
-        }
-        let media = self
-            .refs
-            .items
-            .into_iter()
-            .zip(self.details)
-            .map(|(item, detail)| {
-                if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
-                } else {
-                    PreparedMedia::Image {
-                        url: item.url,
-                        detail: detail.map(to_prepared_detail),
-                    }
-                }
-            });
         let layout_contract = if p.supports_layout(prepared_input::LAYOUT_COMPACT)
             && d.supports_layout(prepared_input::LAYOUT_COMPACT)
         {
@@ -773,7 +827,7 @@ impl PreparedInputPlan {
         Ok(PreparedInputJob {
             parts,
             timeout: remaining,
-            deadline: tokio::time::Instant::from_std(self.deadline),
+            deadline: tokio::time::Instant::from_std(deadline),
         })
     }
 }
@@ -790,14 +844,24 @@ impl PreparedInputPart {
         timeout: Duration,
         count: CountAtSend,
         charges: &Charges,
-    ) -> Result<(), EncodeDispatchFailure> {
+    ) -> Result<(), PreparedEncodeFailure> {
         let result =
             send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count, charges)
                 .await;
         if result.is_ok() {
             liveness::on_sibling_contact(&self.worker);
         }
-        result
+        result.map_err(|failure| {
+            tracing::warn!(
+                worker = self.worker.redacted_url(),
+                error = %failure,
+                "Prepared-input encode RPC failed"
+            );
+            PreparedEncodeFailure {
+                encoder: self.worker.base_url().to_string(),
+                failure,
+            }
+        })
     }
 }
 
@@ -830,7 +894,7 @@ impl PreparedInputJob {
         mut self,
         count: CountAtSend,
         charges: Charges,
-    ) -> Result<(), EncodeDispatchFailure> {
+    ) -> Result<(), PreparedEncodeFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {

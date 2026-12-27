@@ -14,6 +14,7 @@ use crate::routers::{
             encode,
             request_execution::{
                 execute_batch_dispatch, execute_epd_dispatch, execute_pd_dispatch, execute_single,
+                DispatchEncode,
             },
         },
         context::{
@@ -532,7 +533,7 @@ async fn a_push_request_counts_at_its_encoders_call() {
             &mut clients,
             &workers,
             "test-model",
-            Some(EncodeOutputs::Push(plan)),
+            Some(DispatchEncode::Owned(EncodeOutputs::Push(plan))),
             &mut None,
             pair.ahead,
             &AttemptLedger::default(),
@@ -574,7 +575,9 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             &mut clients,
             &workers,
             "test-model",
-            Some(EncodeOutputs::PreparedInput(prepared_input())),
+            Some(DispatchEncode::Owned(EncodeOutputs::PreparedInput(
+                prepared_input(),
+            ))),
             &mut None,
             pair.ahead,
             &AttemptLedger::default(),
@@ -638,7 +641,9 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         &mut clients,
         &workers,
         "test-model",
-        Some(EncodeOutputs::PreparedInput(prepared_input())),
+        Some(DispatchEncode::Owned(EncodeOutputs::PreparedInput(
+            prepared_input(),
+        ))),
         &mut watch,
         pair.ahead,
         &AttemptLedger::default(),
